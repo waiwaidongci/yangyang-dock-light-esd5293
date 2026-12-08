@@ -9,6 +9,7 @@ TEAM = '环埠客运码头标识维护组，负责三个泊位的备用灯箱入
 WORKFLOW = '维修岗在恒定夹具焊接灯箱后做参考与实测两次照度读数。单点判断使同批多个偏差互相遮蔽，固定照度又混入参考源日内波动，工单缺少统计证据。'
 DOWNSTREAM = '向入库台交接基准归一残差、广义 ESD 顺位及需复校的灯箱条码。'
 RESOURCE = 'indicator-optical-checks'
+SHIFT_REVIEW_RESOURCE = 'shift-review'
 SAMPLE_FILE = 'dock-indicator-optical-B3.csv'
 MIN_ROWS = 35
 

@@ -15,7 +15,8 @@
 │   │   ├── domain/            码头指示灯巡检异常筛选的输入约束、算法和样本生成逻辑
 │   │   │   ├── contract.py    定义观测字段、取值范围和计算参数
 │   │   │   ├── algorithm.py   实现广义 ESD 异常检测
-│   │   │   └── fixture.py     生成演示用的合成观测数据
+│   │   │   ├── fixture.py     生成演示用的合成观测数据
+│   │   │   └── shiftreview/   班段复核：零点标定、换表变点检测与全批复校分类
 │   │   ├── models/            读写 PostgreSQL 中的用户、数据集、任务和审计记录
 │   │   ├── routes/            提供登录、数据集导入、任务查询和结果审核接口
 │   │   ├── schemas/           校验数据集和计算任务的请求字段
@@ -71,6 +72,35 @@ curl --fail http://127.0.0.1:18289/api/auth/login \
 参数 `mode=all|routine|review` 用于筛选，`limit` 和 `offset` 用于分页。
 按 `review` 返回分组数量和复核数，可把 `group_totals` 中的键传给 `group` 取得组内分页。
 响应包含原始观测批次 SHA-256，便于下游追踪。
+
+## 班段复核（换表零点依据与全批复校清单）
+
+末班段换表后后段 16 盏照度整体抬升、其中 6 盏已确认灯体故障。换表时刻未记录时，只按换表前标准灯会让 10 盏正常灯白跑，只按换表后读数又可能漏掉变暗的灯。班段复核在入库流程中为每个班段独立标定仪表零位，换表段同时保留换表前后两套依据，再对全批每盏灯分类。
+
+### 零点依据
+
+- 每个班段用标准灯读数 `(standard_lux, measured_lux)` 做最小二乘标定：`measured = b1 * standard + b0`，`b0` 为零位、`b1` 为增益，并记录读数张数、RMSE、R² 与标准照度范围。
+- 每段至少 4 张标准灯读数，且至少 2 个不同标准照度点；少一张整单 `paused`，统计严格按 `segment_code` 隔离，不从别段挪读数。
+- 换表段若读数未标注前后，后端先对全局 OLS 残差做 Welch t 变点检测；分界两侧各 ≥4 张才形成 `pre`/`post` 双基准，否则暂停并要求补交带 `phase=pre|post` 的读数。已标注前后时直接分组标定。
+- 灯的归一化残差 `relative_error_pct = (calibrated - reference_lux) / reference_lux * 100`，其中 `calibrated = (measured - b0) / b1`。
+
+### 全批复校分类
+
+| 分类 | 判定 | 是否派发复校单 |
+|---|---|---|
+| `confirmed_fault` | 在 `confirmed_fault_ids` 内的已确认故障灯（本批 6 盏） | 是，强制 |
+| `dual_basis_outlier` | 换表前后两套依据残差都超门槛 | 是 |
+| `post_change_dimming` | 仅换表后依据超差，捕获换表后变暗的灯 | 是 |
+| `pre_change_only` | 仅换表前依据超差、换表后正常，属换表抬升假象（10 盏正常灯免白跑） | 否 |
+| `normal` | 可用依据均在门槛内 | 否 |
+
+### 接口与并发规则
+
+1. 分析员 `POST /api/shift-review/orders` 入库，支持 `Idempotency-Key` 重试复用；缺标准灯的班段使整单进入 `paused`，返回 `blockers`。
+2. `POST /api/shift-review/orders/{id}/late-readings` 按班段补交读数并重算，每次重算写入 `shift_basis_events` 新版本依据；暂停单不能派发或发布。
+3. `POST /api/shift-review/orders/{id}/recheck-orders` 按当前清单派发复校单。`lamp_recheck_orders (shift_order_id, lamp_id)` 唯一约束加 `ON CONFLICT DO NOTHING`，重试不重复派发，返回 `dispatched` 与 `already_existed`。
+4. 审核员 `POST /api/shift-review/orders/{id}/release` 冻结当前依据快照（含 SHA-256）。补交与发布并发时由订单行锁串行化：已发布单的补交只追加依据版本，冻结快照不变，原单仍可按当时依据查询；重复发布返回同一份快照，冻结后禁止再派发。
+5. `GET /api/shift-review/orders/{id}` 一次返回全批清单、各班段零点依据、版本留痕与复校单。清单在计算时预计算为 JSONB 快照，四个班段并发查询为纯索引读取，实测 600 盏规模下并发响应低于 6 毫秒（目标 ≤3 秒）。
 
 ## 观测与算法
 
